@@ -3,7 +3,7 @@
     ;; URIs and canonical paths
     uri->path path->uri canonical-path normalise-path
     ;; relative paths and globs
-    path-relative-to compile-glob glob? glob-pattern glob-match?
+    path-components path-relative-to compile-glob glob? glob-pattern glob-match?
     ;; name patterns
     wildcard-match?)
   (import (chezscheme) (analysis posix))
@@ -96,6 +96,7 @@
       (or (real-path absolute) (normalise-path absolute))))
 
   (define (path-components p)
+    (unless (string? p) (assertion-violationf 'path-components "~s is not a path" p))
     (filter (lambda (part) (not (string=? part ""))) (split-path p)))
 
   (define (path-relative-to path base)

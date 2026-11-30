@@ -1,4 +1,10 @@
-(import (chezscheme) (check) (fixtures) (analysis config) (analysis project))
+(import (chezscheme) (check) (fixtures) (analysis config) (analysis project) (analysis posix))
+
+;; git's global ignore file is found under these, so no user's own file
+;; reaches a test.
+(define git-home (format "/tmp/cz-git-home-~a" (process-id)))
+(putenv "HOME" git-home)
+(putenv "XDG_CONFIG_HOME" (string-append git-home "/.config"))
 
 (define (library-text name) (format "(library ~a (export) (import (chezscheme)))\n" name))
 
@@ -278,6 +284,89 @@
         (check (not (project-layout-same? readable locked)))
         (check (project-layout-same-for-analysis? readable locked))))
     (chmod (project-file p "locked") #o755)
+    (remove-project! p)))
+
+(define (includes p . names)
+  (let ([config (find-project-config (project-file p "x.ss") (project-root p))])
+    (map (lambda (name) (project-includes? config (project-file p name))) names)))
+
+(define (write-global-ignore! text)
+  (system (format "mkdir -p '~a/.config/git'" git-home))
+  (call-with-output-file (string-append git-home "/.config/git/ignore") (lambda (out) (put-string out text)) 'truncate))
+
+(test "a path belongs to its project unless it or a directory above it is hidden, excluded, ignored by git, another project, or a link out"
+  (let ([p (make-project "membership"
+             (list (cons ".cz" "(exclude \"generated/**\")\n")
+                   (cons ".git/info/exclude" "local-only.sls\n")
+                   (cons ".gitmodules" "[submodule \"vendor/v\"]\n\tpath = vendor/v\n")
+                   (cons ".gitignore" "# built\n/build/\n*.tmp.sls\n!keep.tmp.sls\nout/**\n!out/kept.sls\n")
+                   (cons "src/a.sls" (library-text "(a)"))
+                   (cons "src/scratch.tmp.sls" "")
+                   (cons "src/keep.tmp.sls" "")
+                   (cons "src/local-only.sls" "")
+                   (cons "src/globally-ignored.sls" "")
+                   (cons "src/build/b.sls" "")
+                   (cons "build/c.sls" "")
+                   (cons "out/kept.sls" "")
+                   (cons "out/dropped.sls" "")
+                   (cons "tools/.gitignore" "gen[0-9].sls\n")
+                   (cons "tools/gen1.sls" "")
+                   (cons "tools/tool.sls" "")
+                   (cons ".hidden/h.sls" "")
+                   (cons "generated/g.sls" "")
+                   (cons "vendor/v/.git" "gitdir: ../../.git/modules/vendor/v\n")
+                   (cons ".git/modules/vendor/v/info/exclude" "*.ignored.sls\n")
+                   (cons "vendor/v/lib/v.sls" "")
+                   (cons "vendor/v/lib/v.ignored.sls" "")
+                   (cons "vendor/v/tmp.tmp.sls" "")
+                   (cons "checkout/.git" "gitdir: /elsewhere\n")
+                   (cons "checkout/src/d.sls" "")
+                   (cons "nested/.cz" "(root)\n")
+                   (cons "nested/e.sls" "")))]
+        [outside (format "/tmp/cz-membership-outside-~a" (process-id))])
+    (write-global-ignore! "globally-ignored.sls\n")
+    (system (format "mkdir -p '~a' && ln -s '~a' '~a'" outside outside (project-file p "out-link")))
+    (system (format "ln -s '~a' '~a'" (project-file p "src") (project-file p "src-link")))
+    (check-equal? '(#t #t #t #f #f #f #f #t #t #f #f #t)
+      (includes p "src/a.sls" "src" "src/keep.tmp.sls" "src/scratch.tmp.sls" "src/local-only.sls" "build/c.sls"
+        "src/globally-ignored.sls" "src/build/b.sls" "out/kept.sls" "out/dropped.sls" "tools/gen1.sls" "tools/tool.sls"))
+    (check-equal? '(#f #f #t #f #t #f #f #f #t)
+      (includes p ".hidden/h.sls" "generated/g.sls" "vendor/v/lib/v.sls" "vendor/v/lib/v.ignored.sls" "vendor/v/tmp.tmp.sls"
+        "checkout/src/d.sls" "nested/e.sls" "out-link/x.sls" "src-link/a.sls"))
+    (write-global-ignore! "")
+    (system (format "rm -rf '~a'" outside))
+    (remove-project! p)))
+
+(test "outside a repository no .gitignore applies, and an empty one holds no rules"
+  (let ([p (make-project "membership-no-repository"
+             (list (cons ".cz" "(root)\n") (cons ".gitignore" "*.sls\n") (cons "a.sls" "")
+                   (cons "sub/.git/HEAD" "") (cons "sub/.gitignore" "") (cons "sub/.cz" "") (cons "sub/b.sls" "")))])
+    (check-equal? '(#t) (includes p "a.sls"))
+    (let ([config (find-project-config (project-file p "sub/b.sls") "/")])
+      (check-equal? (project-file p "sub") (config-root config))
+      (check (project-includes? config (project-file p "sub/b.sls"))))
+    (remove-project! p)))
+
+(test "the layout lists the project's source files and nested projects as project-source-files and project-includes? decide"
+  (let ([p (make-project "membership-layout"
+             (list (cons ".cz" "")
+                   (cons ".gitignore" "/build/\n")
+                   (cons "src/a.sls" (library-text "(a)"))
+                   (cons "src/main.sps" "(import (a))\n")
+                   (cons "build/a.sls" (library-text "(a)"))
+                   (cons "nested/.cz" "(root)\n")
+                   (cons "nested/n.sls" (library-text "(n)"))))])
+    (mkdir (project-file p ".git"))
+    (system (format "ln -s '~a' '~a'" (project-file p "src") (project-file p "again")))
+    (let ([layout (layout-of p)] [config (find-project-config (project-file p "x.ss") (project-root p))])
+      (check-equal? (under p "src/a.sls" "src/main.sps") (project-layout-source-files layout))
+      (check-equal? (project-source-files config (project-root p)) (project-layout-source-files layout))
+      (check-equal? (under p "nested") (project-layout-projects layout))
+      (check-equal? '() (project-layout-ambiguous layout))
+      (check (for-all (lambda (f) (project-includes? config f)) (project-layout-source-files layout)))
+      (write-project-file! p ".gitignore" "")
+      (check (not (project-layout-current? layout)))
+      (check-equal? '(("a")) (map car (project-layout-ambiguous (layout-of p)))))
     (remove-project! p)))
 
 (test-exit)

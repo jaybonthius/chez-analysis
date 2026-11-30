@@ -2,12 +2,12 @@
   (export
     ;; finding and reading
     find-project-config read-config-file default-project-config config-file-name
-    config-file-root? repository-submodules
+    config-file-root? repository? repository-submodules
     ;; configurations
     config? config-root config-root-marker config-files config-absent-files config-notes config-current?
     config-library-directories config-library-extensions config-source-extensions
     config-file-kind config-reader-mode config-case-sensitive? config-preload
-    config-excluded? config-source-files config-definition-forms config-syntax-binding-forms
+    config-excluded? config-definition-forms config-syntax-binding-forms
     config-lint config-format config-worker-limits config-environment
     file-kind file-kind-set root-marker root-marker-set
     ;; worker limits
@@ -407,7 +407,9 @@
   (define (in-directory dir name)
     (if (string=? dir "/") (string-append "/" name) (string-append dir "/" name)))
 
-  (define (repository? dir) (file-exists? (in-directory dir ".git")))
+  (define (repository? dir)
+    (unless (string? dir) (assertion-violationf 'repository? "~s is not a directory" dir))
+    (file-exists? (in-directory dir ".git")))
 
   (define (trim s)
     (let loop ([start 0] [end (string-length s)])
@@ -554,24 +556,4 @@
   (define (config-reader-mode c path) (first-rule (config-reader-modes c) path))
 
   (define (config-excluded? c path)
-    (exists (lambda (g) (glob-match? g path)) (config-excludes c)))
-
-  ;; A directory below the named one that cannot be read is named in its
-  ;; project's layout notes, so it is skipped here; hidden directories hold
-  ;; version control and tools' state, not the project's sources.
-  (define (config-source-files c dir)
-    (unless (config? c) (assertion-violationf 'config-source-files "~s is not a configuration" c))
-    (unless (string? dir) (assertion-violationf 'config-source-files "~s is not a directory" dir))
-    (let walk ([dir dir] [top? #t])
-      (apply append
-        (map (lambda (name)
-               (let ([p (string-append dir "/" name)])
-                 (cond
-                   [(config-excluded? c p) '()]
-                   ;; A link can lead out of the tree, or back into it for ever.
-                   [(file-symbolic-link? p) '()]
-                   [(file-directory? p) (if (char=? (string-ref name 0) #\.) '() (walk p #f))]
-                   [(member (string-append "." (or (path-extension p) "")) (config-source-extensions c)) (list p)]
-                   [else '()])))
-             (list-sort string<?
-               (if top? (directory-list dir) (guard (e [(i/o-error? e) '()]) (directory-list dir)))))))))
+    (exists (lambda (g) (glob-match? g path)) (config-excludes c))))
