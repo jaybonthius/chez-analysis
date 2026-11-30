@@ -108,18 +108,14 @@
         [(string=? dir "/") #f]
         [else (loop (path-parent dir))])))
 
-  ;; Which paths belong to a project. A path belongs when every directory
-  ;; from the project's root down to it, and the path itself, is an entry of
-  ;; the project: not hidden, not excluded, not ignored by git, not another
-  ;; project's root, and not a link that leads outside the root. The layout
-  ;; walk, the language server's index and the tools that list a project's
-  ;; files all decide by scope-entry, so they agree.
+  ;; The layout walk, the language server's index and the tools that list a
+  ;; project's files all decide which paths belong to a project by
+  ;; scope-entry, so they agree.
 
   (define-record-type ignore-rule
     (nongenerative) (sealed #t)
     (fields base components negated? directory-only?))
 
-  ;; An empty file, or one that cannot be read, has no lines.
   (define (read-lines file)
     (guard (c [(i/o-error? c) '()])
       (call-with-input-file file
@@ -225,7 +221,7 @@
       (if (string=? base "/")
           (path-components path)
           (and (fx> (string-length path) (fx+ n 1)) (string=? (substring path 0 n) base)
-           (char=? (string-ref path n) #\/)
+               (char=? (string-ref path n) #\/)
                (path-components (substring path (fx+ n 1) (string-length path)))))))
 
   ;; The last rule that matches decides, as in git.
@@ -309,16 +305,15 @@
   ;; git's ignore files apply only inside a repository: the global file and
   ;; the repository's info/exclude, then each .gitignore from its top down,
   ;; each later one taking precedence.
-  (define (repository-ignore-rules repository note-stamp!)
+  (define (repository-ignore-rules repository note-stamp! note-absent?)
     (let ([global (global-ignore-file note-stamp!)] [git-dir (git-directory repository)])
       (append
         (if global (read-ignore-file global repository note-stamp! #t) '())
         (if git-dir (read-ignore-file (in-directory git-dir "info/exclude") repository note-stamp! #t) '())
-        (read-ignore-file (in-directory repository ".gitignore") repository note-stamp! #f))))
+        (read-ignore-file (in-directory repository ".gitignore") repository note-stamp! note-absent?))))
 
   (define-enumeration entry-kind (file directory project outside unreadable) entry-kinds)
 
-  ;; repository and rules are #f outside a repository.
   (define-record-type scope
     (nongenerative) (sealed #t)
     (fields config real-root repository rules))
@@ -329,10 +324,14 @@
            [repository (enclosing-repository root)])
       (make-scope config real-root repository
         (and repository
+             ;; The walk keeps the stamps of the root and the directories
+             ;; below it, which a .gitignore created in them changes, but not
+             ;; of those above it.
              (let loop ([dir root] [below '()])
                (if (string=? dir repository)
-                   (apply append (repository-ignore-rules repository note-stamp!)
-                     (map (lambda (d) (read-ignore-file (in-directory d ".gitignore") d note-stamp! #f)) below))
+                   (apply append (repository-ignore-rules repository note-stamp! (not (string=? repository root)))
+                     (map (lambda (d) (read-ignore-file (in-directory d ".gitignore") d note-stamp! (not (string=? d root))))
+                          below))
                    (loop (path-parent dir) (cons dir below))))))))
 
   ;; A nested repository belongs to the project only as a submodule that
@@ -341,9 +340,6 @@
     (guard (c [(config-error? c) #f])
       (string=? (config-root (find-project-config (in-directory p ".") (config-root config))) (config-root config))))
 
-  ;; The kind of the entry name of dir, with the scope inside it when it is
-  ;; a directory of the project, or the stamp of its .cz when it cannot be
-  ;; read.
   (define (scope-entry s dir name note-stamp!)
     (let* ([p (in-directory dir name)] [config (scope-config s)]
            [link? (file-symbolic-link? p)]
@@ -354,6 +350,13 @@
         [(char=? (string-ref name 0) #\.) (values (entry-kind outside) #f)]
         [(config-excluded? config p) (values (entry-kind outside) #f)]
         [(and link? (not (and real (inside? real (scope-real-root s))))) (values (entry-kind outside) #f)]
+        ;; The walk lists a directory reached directly under that path
+        ;; alone, so a link to it is no second way in, which also ends a
+        ;; link's cycle. A link to a file stays: it can be what makes Chez
+        ;; find a library under a directory.
+        [(and link? (file-directory? p)
+              (project-includes? config (in-directory* (config-root config) (path-relative-to real (scope-real-root s)))))
+         (values (entry-kind outside) #f)]
         [(file-directory? p)
          ;; The directory's own stamp changes when a file is created in it,
          ;; so only a file that exists needs one.
@@ -368,7 +371,7 @@
                 (note-stamp! gitmodules (path-stamp gitmodules)))
               (if (member-repository? config p)
                   (values (entry-kind directory)
-                    (make-scope config (scope-real-root s) p (repository-ignore-rules p note-stamp!)))
+                    (make-scope config (scope-real-root s) p (repository-ignore-rules p note-stamp! #f)))
                   (values (entry-kind outside) #f))]
              [else
               (values (entry-kind directory)
@@ -381,25 +384,32 @@
 
   (define (discard-stamp p stamp) (void))
 
+  ;; The scope in force inside dir, a directory below the project's root,
+  ;; and whether dir and every directory above it belong to the project.
+  (define (scope-at config dir)
+    (let ([relative (path-relative-to dir (config-root config))])
+      (let loop ([s (project-scope config discard-stamp)] [at (config-root config)]
+                 [names (if (and relative (not (string=? relative "."))) (path-components relative) '())] [member? #t])
+        (if (null? names)
+            (values s member?)
+            (let-values ([(kind inner) (scope-entry s at (car names) discard-stamp)])
+              (if (eq? kind (entry-kind directory))
+                  (loop inner (in-directory at (car names)) (cdr names) member?)
+                  (loop s (in-directory at (car names)) (cdr names) #f)))))))
+
   (define (project-includes? config path)
     (unless (config? config) (assertion-violationf 'project-includes? "~s is not a configuration" config))
     (unless (string? path) (assertion-violationf 'project-includes? "~s is not a path" path))
     (let ([relative (path-relative-to path (config-root config))])
       (and relative
            (or (string=? relative ".")
-               (let loop ([s (project-scope config discard-stamp)] [dir (config-root config)]
-                          [names (path-components relative)])
-                 (let-values ([(kind inner) (scope-entry s dir (car names) discard-stamp)])
-                   (cond
-                     [(null? (cdr names)) (and (memq kind '(file directory)) #t)]
-                     [(eq? kind (entry-kind directory)) (loop inner (in-directory dir (car names)) (cdr names))]
-                     [else #f])))))))
+               (let ([dir (path-parent path)])
+                 (let-values ([(s member?) (scope-at config dir)])
+                   (and member?
+                        (let-values ([(kind inner) (scope-entry s dir (path-last path) discard-stamp)])
+                          (or (eq? kind (entry-kind file)) (eq? kind (entry-kind directory)))))))))))
 
-  ;; Of two paths to one directory, the one without a link is kept.
-  (define (walk-order dir names)
-    (let-values ([(links others) (partition (lambda (name) (file-symbolic-link? (in-directory dir name)))
-                                   (list-sort string<? names))])
-      (append others links)))
+  (define (in-directory* dir relative) (if (string=? relative ".") dir (in-directory dir relative)))
 
   (define (source-file? config p)
     (member (string-append "." (or (path-extension p) "")) (config-source-extensions config)))
@@ -409,15 +419,8 @@
   (define (project-source-files config dir)
     (unless (config? config) (assertion-violationf 'project-source-files "~s is not a configuration" config))
     (unless (string? dir) (assertion-violationf 'project-source-files "~s is not a directory" dir))
-    (let ([relative (path-relative-to dir (config-root config))] [visited (make-hashtable string-hash string=?)]
-          [files '()])
-      (let walk ([s (let loop ([s (project-scope config discard-stamp)] [at (config-root config)]
-                               [names (if (and relative (not (string=? relative "."))) (path-components relative) '())])
-                      (if (null? names)
-                          s
-                          (let-values ([(kind inner) (scope-entry s at (car names) discard-stamp)])
-                            (loop (if (eq? kind (entry-kind directory)) inner s) (in-directory at (car names)) (cdr names)))))]
-                 [dir dir] [top? #t])
+    (let ([visited (make-hashtable string-hash string=?)] [files '()])
+      (let walk ([s (let-values ([(s member?) (scope-at config dir)]) s)] [dir dir] [top? #t])
         (let ([real (if (file-symbolic-link? dir) (or (guard (c [(posix-error? c) #f]) (real-path dir)) dir) dir)])
           (unless (hashtable-contains? visited real)
             (hashtable-set! visited real #t)
@@ -428,7 +431,7 @@
                     (cond
                       [(eq? kind (entry-kind directory)) (walk inner p #f)]
                       [(and (eq? kind (entry-kind file)) (source-file? config p)) (set! files (cons p files))]))))
-              (walk-order dir (if top? (directory-list dir) (guard (e [(i/o-error? e) '()]) (directory-list dir))))))))
+              (list-sort string<? (if top? (directory-list dir) (guard (e [(i/o-error? e) '()]) (directory-list dir))))))))
       (reverse files)))
 
   (define (compute-project-layout config previous)
@@ -462,7 +465,7 @@
             (hashtable-set! visited real #t)
             (note-stamp! dir (path-stamp dir))
             (let ([names (guard (c [(i/o-error? c) (note! "~a could not be listed: ~a" dir (condition-text c)) #f])
-                           (walk-order dir (directory-list dir)))])
+                           (list-sort string<? (directory-list dir)))])
               (when names
                 (for-each
                   (lambda (name)

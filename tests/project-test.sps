@@ -330,7 +330,7 @@
     (check-equal? '(#t #t #t #f #f #f #f #t #t #f #f #t)
       (includes p "src/a.sls" "src" "src/keep.tmp.sls" "src/scratch.tmp.sls" "src/local-only.sls" "build/c.sls"
         "src/globally-ignored.sls" "src/build/b.sls" "out/kept.sls" "out/dropped.sls" "tools/gen1.sls" "tools/tool.sls"))
-    (check-equal? '(#f #f #t #f #t #f #f #f #t)
+    (check-equal? '(#f #f #t #f #t #f #f #f #f)
       (includes p ".hidden/h.sls" "generated/g.sls" "vendor/v/lib/v.sls" "vendor/v/lib/v.ignored.sls" "vendor/v/tmp.tmp.sls"
         "checkout/src/d.sls" "nested/e.sls" "out-link/x.sls" "src-link/a.sls"))
     (write-global-ignore! "")
@@ -367,6 +367,28 @@
       (write-project-file! p ".gitignore" "")
       (check (not (project-layout-current? layout)))
       (check-equal? '(("a")) (map car (project-layout-ambiguous (layout-of p)))))
+    (remove-project! p)))
+
+(test "a directory reached both through a link and by its own path belongs by its own path alone, for the layout and for project-includes?"
+  (let ([p (make-project "membership-two-paths"
+             (list (cons ".cz" "(root)\n") (cons "z/dir/f.sls" (library-text "(dir f)"))
+                   (cons ".vendored/lib/v.sls" (library-text "(lib v)"))))])
+    (mkdir (project-file p "a"))
+    (system (format "ln -s ../z/dir '~a'" (project-file p "a/lnk")))
+    (system (format "ln -s '~a' '~a'" (project-file p ".vendored/lib") (project-file p "lib")))
+    (system (format "ln -s '~a' '~a'" (project-root p) (project-file p "z/loop")))
+    (let ([layout (layout-of p)])
+      (check-equal? (under p "lib/v.sls" "z/dir/f.sls") (project-layout-source-files layout))
+      (check-equal? '(#f #t #t #f) (includes p "a/lnk/f.sls" "z/dir/f.sls" "lib/v.sls" "z/loop/z/dir/f.sls")))
+    (remove-project! p)))
+
+(test "a .gitignore created above a project's root, inside its repository, makes the layout no longer current"
+  (let ([p (make-project "membership-ignore-above"
+             (list (cons ".git/HEAD" "") (cons "sub/.cz" "(root)\n") (cons "sub/a.sls" (library-text "(a)"))))])
+    (let ([layout (compute-project-layout (find-project-config (project-file p "sub/a.sls") "/") #f)])
+      (check-equal? (under p "sub/a.sls") (project-layout-source-files layout))
+      (write-project-file! p ".gitignore" "a.sls\n")
+      (check (not (project-layout-current? layout))))
     (remove-project! p)))
 
 (test-exit)
